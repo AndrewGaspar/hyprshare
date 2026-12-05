@@ -8,6 +8,9 @@ hl.config({
     animations = { enabled = false },
     misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
     debug = { disable_logs = false },
+    -- isolation: no X server and no OpenXR session from a test compositor
+    xwayland = { enabled = false },
+    openxr = { enabled = false },
 })
 
 -- Three floating test windows with distinct sizes, so a redirect is visible as a size change.

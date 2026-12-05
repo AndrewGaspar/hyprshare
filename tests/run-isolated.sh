@@ -37,6 +37,11 @@ DRM_NODE="${DRM_NODE:-/dev/dri/renderD128}"
 
 [[ -x "$PROBE" ]] || { echo "build the probe first: make -C $HERE"; exit 2; }
 [[ -f "$PLUGIN" ]] || { echo "no plugin at $PLUGIN"; exit 2; }
+# HYPRSHARE_PACKAGED_PATH: load (and unload) by the packaged path instead, as hyprland-xr.lua does.
+# Nothing is installed there: HypXRland's plugin redirect serves its own build for that path
+# (tests/run-in-container.sh stages the plugin in the compositor's plugin dir).
+PACKAGED="${HYPRSHARE_PACKAGED_PATH:-}"
+[[ -n "$PACKAGED" ]] && PLUGIN="$PACKAGED"
 
 [[ -S "$NEST_WAYLAND" ]] || { echo "NEST_WAYLAND must be the absolute path of a nesting compositor's socket (see tests/run-in-container.sh)"; exit 2; }
 
@@ -60,7 +65,7 @@ cleanup() {
         for _ in $(seq 50); do kill -0 "$COMPOSITOR_PID" 2>/dev/null || break; sleep 0.1; done
         kill -9 "$COMPOSITOR_PID" 2>/dev/null
     fi
-    cp "$T"/run/hypr/*/hyprland.log "$T/logs/" 2>/dev/null
+    cp "$T"/run/hypr/*/hyprland*.log "$T/logs/" 2>/dev/null # hyprlandd.log for a Debug build
     if [[ -n "${LOG_EXPORT_DIR:-}" ]]; then
         cp -r "$T/logs/." "$LOG_EXPORT_DIR/" 2>/dev/null
         echo "logs exported to $LOG_EXPORT_DIR"
@@ -136,6 +141,11 @@ echo "monitors: $(ctl monitors -j | jq -r '[.[].name] | join(",")')"
 # --- plugin -----------------------------------------------------------------------------------
 expect_eq "plugin load" "ok" "$(ctl plugin load "$PLUGIN" | tail -1)"
 sleep 0.5
+if [[ -n "$PACKAGED" ]]; then
+    SERVED="$(awk '$6 ~ /\/hyprshare\/hyprshare\.so$/ { print $6; exit }' "/proc/$COMPOSITOR_PID/maps")"
+    echo "packaged path $PACKAGED served from: ${SERVED:-NOT MAPPED}"
+    expect_match "packaged path loads through the plugin redirect" "*/hyprshare/hyprshare.so" "$([[ "$SERVED" != "$PACKAGED" ]] && echo "$SERVED")"
+fi
 ctl plugin list | head -3
 
 # --- windows ----------------------------------------------------------------------------------
@@ -345,7 +355,7 @@ wait "$PID_xF" 2>/dev/null
 expect_eq "xF survived unload with no protocol error" "0" "$(grep -c 'invalid object' "$T/logs/xF.err")"
 
 ctl rollinglog >"$T/logs/rolling.log" 2>/dev/null
-grep -i "hyprshare\|captureToplevel\|Couldn't capture" "$T/run/hypr/$HIS/hyprland.log" 2>/dev/null | tail -10 > "$T/logs/plugin-lines.log"
+grep -i "hyprshare\|captureToplevel\|Couldn't capture" "$T/run/hypr/$HIS"/hyprland*.log 2>/dev/null | tail -10 > "$T/logs/plugin-lines.log"
 
 echo "--- final sharestatus sample (pre-unload) is in $T/logs/status.json"
 echo
