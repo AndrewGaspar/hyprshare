@@ -2,7 +2,7 @@
 #include "CaptureSessions.hpp"
 #include "ShareRedirector.hpp"
 
-#include <src/managers/EventManager.hpp>
+#include <src/ipc/s2/S2.hpp>
 #include <src/managers/eventLoop/EventLoopManager.hpp>
 
 #include <string>
@@ -29,14 +29,14 @@ void HyprShare::notifyChanged() {
     // (kept mapped by -z nodelete) finds no redirector and does nothing.
     g_pEventLoopManager->doLater([] {
         g_scheduled = false;
-        if (!redirector() || !captureSessions() || !g_pEventManager)
+        if (!redirector() || !captureSessions() || !IPC::Socket2::sock())
             return;
 
         auto fp = currentFingerprint();
         if (fp == g_lastFingerprint)
             return;
         g_lastFingerprint = std::move(fp);
-        g_pEventManager->postEvent(SHyprIPCEvent{.event = "hyprshare", .data = "changed"});
+        IPC::Socket2::sock()->postEvent({.event = "hyprshare", .data = "changed"});
     });
 }
 

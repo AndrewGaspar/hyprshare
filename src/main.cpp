@@ -12,6 +12,7 @@
 #include "Glyph.hpp"
 #include "ShareRedirector.hpp"
 
+#include <src/ipc/s1/S1.hpp>
 #include <src/managers/screenshare/ScreenshareManager.hpp>
 #include <src/plugins/PluginAPI.hpp>
 #include <src/protocols/ToplevelExport.hpp>
@@ -137,7 +138,7 @@ static SDispatchResult dispatchShareStop(std::string args) {
     return {};
 }
 
-// hyprctl commands: work under both config front ends (under Lua, `hyprctl dispatch X` is evaluated
+// hyprctl commands (IPC::Socket1 since 0.57): work under both config front ends (under Lua, `hyprctl dispatch X` is evaluated
 // as `hl.dispatch(X)`, so plugin dispatchers registered by name are unreachable from it).
 static std::string resultString(const SDispatchResult& res) {
     return res.success ? "ok" : res.error;
@@ -157,23 +158,23 @@ static std::string commandArgs(const std::string& request) {
     return request.substr(BEGIN, END - BEGIN + 1);
 }
 
-static std::string ctlShareWindow(eHyprCtlOutputFormat, std::string request) {
-    return resultString(dispatchShareWindow(commandArgs(request)));
+static IPC::Socket1::SResponse ctlShareWindow(const IPC::Socket1::SRequest& request) {
+    return resultString(dispatchShareWindow(commandArgs(request.command)));
 }
 
-static std::string ctlSharePause(eHyprCtlOutputFormat, std::string request) {
+static IPC::Socket1::SResponse ctlSharePause(const IPC::Socket1::SRequest& request) {
     return resultString(dispatchSharePause(""));
 }
 
-static std::string ctlShareClear(eHyprCtlOutputFormat, std::string request) {
+static IPC::Socket1::SResponse ctlShareClear(const IPC::Socket1::SRequest& request) {
     return resultString(dispatchShareClear(""));
 }
 
-static std::string ctlShareFocus(eHyprCtlOutputFormat, std::string request) {
+static IPC::Socket1::SResponse ctlShareFocus(const IPC::Socket1::SRequest& request) {
     return resultString(dispatchShareFocus(""));
 }
 
-static std::string ctlShareStop(eHyprCtlOutputFormat, std::string request) {
+static IPC::Socket1::SResponse ctlShareStop(const IPC::Socket1::SRequest& request) {
     if (!captureSessions())
         return "hyprshare: not initialized";
     return std::format("ok {}", stopAll());
@@ -185,7 +186,7 @@ static std::string statusJSON() {
     return redirector() ? redirector()->statusJSON() : "{}";
 }
 
-static std::string ctlShareStatus(eHyprCtlOutputFormat, std::string request) {
+static IPC::Socket1::SResponse ctlShareStatus(const IPC::Socket1::SRequest& request) {
     return statusJSON();
 }
 
@@ -309,12 +310,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addDispatcherV2(PHANDLE, "sharefocus", dispatchShareFocus);
     HyprlandAPI::addDispatcherV2(PHANDLE, "sharestop", dispatchShareStop);
 
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "sharewindow", .exact = false, .fn = ctlShareWindow});
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "shareclear", .exact = false, .fn = ctlShareClear});
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "sharepause", .exact = false, .fn = ctlSharePause});
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "sharestatus", .exact = false, .fn = ctlShareStatus});
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "sharefocus", .exact = false, .fn = ctlShareFocus});
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "sharestop", .exact = false, .fn = ctlShareStop});
+    // Prefix match, like 0.56's `.exact = false`: the request carries the arguments after the name.
+    using IPC::Socket1::COMMAND_MATCH_PREFIX;
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "sharewindow", .match = COMMAND_MATCH_PREFIX, .handler = ctlShareWindow});
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "shareclear", .match = COMMAND_MATCH_PREFIX, .handler = ctlShareClear});
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "sharepause", .match = COMMAND_MATCH_PREFIX, .handler = ctlSharePause});
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "sharestatus", .match = COMMAND_MATCH_PREFIX, .handler = ctlShareStatus});
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "sharefocus", .match = COMMAND_MATCH_PREFIX, .handler = ctlShareFocus});
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, {.name = "sharestop", .match = COMMAND_MATCH_PREFIX, .handler = ctlShareStop});
 
     // Only exists under the Lua front end; returns false (harmlessly) under hyprlang.
     HyprlandAPI::addLuaFunction(PHANDLE, "hyprshare", "share", luaShare);
