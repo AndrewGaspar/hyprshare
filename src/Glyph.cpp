@@ -6,11 +6,13 @@
 #include <src/config/values/types/FloatValue.hpp>
 #include <src/config/values/types/IntValue.hpp>
 #include <src/config/values/types/StringValue.hpp>
-#include <src/desktop/Workspace.hpp>
+#include <src/workspace/HLWorkspace.hpp>
 #include <src/desktop/state/ViewHitTester.hpp>
 #include <src/desktop/state/ViewState.hpp>
 #include <src/desktop/state/WindowState.hpp>
-#include <src/desktop/view/Window.hpp>
+#include <src/desktop/view/window/Window.hpp>
+#include <src/desktop/view/window/WindowBackend.hpp>
+#include <src/desktop/view/window/WindowPresentation.hpp>
 #include <src/managers/SessionLockManager.hpp>
 #include <src/managers/fullscreen/FullscreenController.hpp>
 #include <src/managers/input/InputManager.hpp>
@@ -53,7 +55,7 @@ template <typename T, typename... Args>
 static SP<T> addValue(HANDLE handle, Args&&... args) {
     auto v = makeShared<T>(std::forward<Args>(args)...);
     if (!HyprlandAPI::addConfigValueV2(handle, v))
-        Log::logger->log(Log::ERR, "[hyprshare] failed to register config value {}", v->name());
+        LOG(Log::ERR, "[hyprshare] failed to register config value {}", v->name());
     return v;
 }
 
@@ -162,14 +164,20 @@ PHLWINDOW CGlyphDecoration::window() const {
 
 CBox CGlyphDecoration::boxGlobal() const {
     const auto WINDOW = m_window.lock();
+    if (!WINDOW)
+        return {};
+    return boxGlobal(WINDOW->presentation().renderPresentation());
+}
+
+CBox CGlyphDecoration::boxGlobal(const Render::SWindowRenderPresentation& presentation) const {
+    const auto WINDOW = m_window.lock();
     if (!WINDOW || !glyphs())
         return {};
 
+    // The workspace offset is already zero for a pinned window (resolveWindowPresentation).
     const auto& C  = glyphs()->config();
     CBox        wb = WINDOW->getWindowMainSurfaceBox();
-    if (WINDOW->m_workspace && !WINDOW->m_pinned)
-        wb.translate(WINDOW->m_workspace->m_renderOffset->value());
-    wb.translate(WINDOW->m_floatingOffset);
+    wb.translate(presentation.workspaceOffset + presentation.floatingOffset);
 
     const double S     = C.size;
     const bool   RIGHT = C.corner == CORNER_TOP_RIGHT || C.corner == CORNER_BOTTOM_RIGHT;
@@ -188,7 +196,7 @@ eGlyphState CGlyphDecoration::state() const {
     if (!redirector()->shareModeActive())
         return GLYPH_NONE;
 
-    if (!WINDOW->m_isMapped || WINDOW->isHidden() || WINDOW->isX11OverrideRedirect())
+    if (!WINDOW->mapped() || WINDOW->isHidden() || WINDOW->backend().traits().overrideRedirect)
         return GLYPH_NONE;
 
     const auto& C = glyphs()->config();
@@ -206,7 +214,7 @@ eGlyphState CGlyphDecoration::state() const {
     return STATE;
 }
 
-void CGlyphDecoration::draw(PHLMONITOR monitor, float const& a) {
+void CGlyphDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR monitor, float const& a, const Render::SWindowRenderPresentation& presentation) {
     const auto STATE = state();
     if (STATE == GLYPH_NONE || !monitor)
         return;
@@ -214,7 +222,7 @@ void CGlyphDecoration::draw(PHLMONITOR monitor, float const& a) {
     const auto  WINDOW = m_window.lock();
     const auto& C      = glyphs()->config();
 
-    CBox        box = boxGlobal();
+    CBox        box = boxGlobal(presentation);
     box.translate(-monitor->m_position + g_pHyprRenderer->depthRenderOffset(WINDOW)).scale(monitor->m_scale).round();
     if (box.w < 2 || box.h < 2)
         return;
@@ -243,12 +251,13 @@ void CGlyphDecoration::draw(PHLMONITOR monitor, float const& a) {
         inner = box;
 
     // fill disc
-    g_pHyprRenderer->addPassElement(makeUnique<CRectPassElement>(CRectPassElement::SRectData{
-        .box           = inner,
-        .color         = fill,
-        .round         = sc<int>(inner.w / 2.0),
-        .roundingPower = 2.F,
-    }));
+    Render::IHyprRenderer::addPassElement(ctx,
+                                          makeUnique<CRectPassElement>(CRectPassElement::SRectData{
+                                              .box           = inner,
+                                              .color         = fill,
+                                              .round         = sc<int>(inner.w / 2.0),
+                                              .roundingPower = 2.F,
+                                          }));
 
     // outline ring
     if (BORDER >= 1) {
@@ -261,7 +270,7 @@ void CGlyphDecoration::draw(PHLMONITOR monitor, float const& a) {
         ring.borderSize    = sc<int>(BORDER);
         ring.roundingPower = 2.F;
         ring.window        = WINDOW;
-        g_pHyprRenderer->addPassElement(makeUnique<CBorderPassElement>(ring));
+        Render::IHyprRenderer::addPassElement(ctx, makeUnique<CBorderPassElement>(ring));
     }
 
     // PAUSED: two bars, in the outline colour
@@ -274,10 +283,11 @@ void CGlyphDecoration::draw(PHLMONITOR monitor, float const& a) {
         const double LEFT = inner.x + (inner.w - (BW * 2 + GAP)) / 2.0;
         bar.a *= ALPHA;
         for (int i = 0; i < 2; ++i) {
-            g_pHyprRenderer->addPassElement(makeUnique<CRectPassElement>(CRectPassElement::SRectData{
-                .box   = CBox{LEFT + i * (BW + GAP), TOP, BW, BH}.round(),
-                .color = bar,
-            }));
+            Render::IHyprRenderer::addPassElement(ctx,
+                                                  makeUnique<CRectPassElement>(CRectPassElement::SRectData{
+                                                      .box   = CBox{LEFT + i * (BW + GAP), TOP, BW, BH}.round(),
+                                                      .color = bar,
+                                                  }));
         }
     }
 }
@@ -332,8 +342,9 @@ CGlyphManager::~CGlyphManager() {
     m_buttonListener.reset();
 
     // Damage where glyphs were, then detach. Removal is queued per window and processed at once
-    // for mapped, visible windows; a hidden window processes it when shown again — fine, because
-    // the .so is nodelete and a detached glyph draws nothing (state() needs glyphs()).
+    // ... and done at once (0.57 erases pending removals even for hidden windows). A draw already
+    // queued may still hold a reference: fine, because the .so is nodelete and a detached glyph
+    // draws nothing (state() needs glyphs()).
     damageAll();
     const auto DECOS = m_decos;
     m_decos.clear();
@@ -358,10 +369,10 @@ CGlyphDecoration* CGlyphManager::decoFor(const PHLWINDOW& window) const {
 }
 
 void CGlyphManager::attach(PHLWINDOW window) {
-    if (!window || !window->m_isMapped || decoFor(window))
+    if (!window || !window->mapped() || decoFor(window))
         return;
 
-    auto  deco = makeUnique<CGlyphDecoration>(window);
+    auto  deco = makeShared<CGlyphDecoration>(window);
     auto* RAW  = deco.get();
     if (HyprlandAPI::addWindowDecoration(m_handle, window, std::move(deco)))
         m_decos.emplace_back(RAW);
@@ -411,11 +422,11 @@ void CGlyphManager::onButton(const IPointer::SButtonEvent& e, Event::SCallbackIn
         return;
 
     // Leave modified clicks (SUPER+drag binds, etc.) and locked / layer-focused input alone.
-    if (g_pInputManager->getModsFromAllKBs() != 0 || g_pInputManager->m_lastFocusOnLS || g_pSessionLockManager->isSessionLocked())
+    if (g_pInputManager->getModsFromAllKBs() || g_pInputManager->m_lastFocusOnLS || g_pSessionLockManager->isSessionLocked())
         return;
 
     const auto WINDOW = Desktop::viewState()->hitTest().windowAt(COORDS, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
-    if (!WINDOW || WINDOW->hasPopupAt(COORDS))
+    if (!WINDOW || (!WINDOW->backend().isX11() && WINDOW->hasPopupAt(COORDS)))
         return;
 
     auto* const DECO = decoFor(WINDOW);
@@ -438,7 +449,7 @@ void CGlyphManager::onClick(const PHLWINDOW& window, eGlyphState state) {
         default: return;
     }
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] glyph click on 0x{:x} ({}): {}", rc<uintptr_t>(window.get()), glyphStateName(state), res.success ? "ok" : res.error);
+    LOG(Log::DEBUG, "[hyprshare] glyph click on 0x{:x} ({}): {}", rc<uintptr_t>(window.get()), glyphStateName(state), res.success ? "ok" : res.error);
 }
 
 std::string CGlyphManager::statusJSON() const {

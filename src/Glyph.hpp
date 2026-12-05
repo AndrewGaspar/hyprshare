@@ -8,8 +8,9 @@
 //   PAUSED — the window whose share the user paused: click to resume (filled amber, pause bars)
 //
 // Rendering: an ordinary window decoration (IHyprWindowDecoration) that adds rect/border pass
-// elements in the normal render pass, like the border and group bar. Window capture renders with
-// decorate=false (CScreenshareFrame::renderWindow), so the glyph never reaches the shared stream.
+// elements to the render context it is drawn into, like the border and group bar. Window capture
+// renders without decorations (CScreenshareFrame::renderWindow), so the glyph never reaches the
+// shared stream.
 //
 // Input: NOT via DECORATION_ALLOWS_MOUSE_INPUT. CWindow::checkInputOnDecos only offers a click to a
 // decoration whose positioner box contains the cursor, and the positioner gives ABSOLUTE decorations
@@ -25,6 +26,7 @@
 #include <src/helpers/Color.hpp>
 #include <src/helpers/memory/Memory.hpp>
 #include <src/render/decorations/IHyprWindowDecoration.hpp>
+#include <src/render/WindowRenderPresentation.hpp>
 
 #include <cstdint>
 #include <string>
@@ -71,7 +73,7 @@ namespace HyprShare {
 
         virtual SDecorationPositioningInfo getPositioningInfo();
         virtual void                       onPositioningReply(const SDecorationPositioningReply& reply);
-        virtual void                       draw(PHLMONITOR, float const& a);
+        virtual void                       draw(Render::CRenderContext& ctx, PHLMONITOR, float const& a, const Render::SWindowRenderPresentation& presentation);
         virtual eDecorationType            getDecorationType();
         virtual void                       updateWindow(PHLWINDOW);
         virtual void                       damageEntire();
@@ -81,8 +83,10 @@ namespace HyprShare {
 
         // State as it would be drawn right now; GLYPH_NONE if nothing is drawn.
         eGlyphState state() const;
-        // The glyph's box in global logical coordinates (includes workspace render offset).
+        // The glyph's box in global logical coordinates (includes the workspace render offset and
+        // the floating offset), as the window is presented now / as `presentation` places it.
         CBox      boxGlobal() const;
+        CBox      boxGlobal(const Render::SWindowRenderPresentation& presentation) const;
         PHLWINDOW window() const;
 
       private:
@@ -113,7 +117,7 @@ namespace HyprShare {
 
         void*                          m_handle = nullptr; // plugin HANDLE
         SGlyphConfig                   m_config;
-        std::vector<CGlyphDecoration*> m_decos; // owned by their windows; unregistered by their dtor
+        std::vector<CGlyphDecoration*> m_decos; // owned (shared) by their windows; unregistered by their dtor
         std::vector<SPress>            m_presses;
 
         CHyprSignalListener            m_openListener, m_reloadListener, m_buttonListener;
