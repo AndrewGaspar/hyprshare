@@ -8,16 +8,18 @@
 #include <src/desktop/state/ViewQuery.hpp>
 #include <src/desktop/state/ViewState.hpp>
 #include <src/desktop/state/WindowState.hpp>
-#include <src/desktop/view/Window.hpp>
+#include <src/desktop/view/window/Window.hpp>
 #include <src/helpers/Format.hpp>
 #include <src/helpers/cm/ColorManagement.hpp>
 #include <src/managers/eventLoop/EventLoopManager.hpp>
 #include <src/managers/eventLoop/EventLoopTimer.hpp>
 #include <src/managers/screenshare/ScreenshareManager.hpp>
 #include <src/protocols/types/Buffer.hpp>
+#include <src/render/Context.hpp>
 #include <src/render/Renderer.hpp>
 #include <src/render/pass/ClearPassElement.hpp>
 #include <src/state/MonitorState.hpp>
+#include <src/workspace/HLWorkspace.hpp>
 
 #include <hyprgraphics/egl/Egl.hpp>
 #include <hyprland-toplevel-export-v1.hpp>
@@ -73,15 +75,15 @@ static std::string windowJSON(const PHLWINDOWREF& ref, uintptr_t addressIfDead) 
     if (!WINDOW)
         return std::format(R"({{"address": "{}", "alive": false}})", addressString(addressIfDead));
 
-    return std::format(R"({{"address": "{}", "alive": true, "mapped": {}, "class": "{}", "title": "{}"}})", addressString(addressOf(WINDOW)), WINDOW->m_isMapped,
-                       jsonEscape(WINDOW->m_class), jsonEscape(WINDOW->m_title));
+    return std::format(R"({{"address": "{}", "alive": true, "mapped": {}, "class": "{}", "title": "{}"}})", addressString(addressOf(WINDOW)), WINDOW->mapped(),
+                       jsonEscape(WINDOW->metadata().appID()), jsonEscape(WINDOW->metadata().title()));
 }
 
 // Tag on every window while any share is active, so styling (border rules, ...) can differ in share mode.
 static constexpr const char* MODE_TAG = "screenshare-mode";
 
 static void                  setModeTag(const PHLWINDOW& window, bool on) {
-    if (!window || !window->m_isMapped)
+    if (!window || !window->mapped())
         return;
 
     std::ignore = Config::Actions::tag(std::format("{}{}", on ? "+" : "-", MODE_TAG), window);
@@ -89,7 +91,7 @@ static void                  setModeTag(const PHLWINDOW& window, bool on) {
 
 static void setSharedTag(const PHLWINDOW& window, bool shared) {
     // Same path as the `tagwindow` dispatcher: applies the tag, re-evaluates rules, refreshes decorations.
-    if (!window || !window->m_isMapped)
+    if (!window || !window->mapped())
         return;
 
     std::ignore = Config::Actions::tag(std::format("{}{}", shared ? "+" : "-", SHARED_TAG), window);
@@ -175,7 +177,7 @@ bool CShareRedirector::isActive(const SCapture& capture, Time::steady_tp now) co
 
 PHLWINDOW CShareRedirector::validTarget() const {
     const auto TARGET = m_target.lock();
-    return TARGET && TARGET->m_isMapped ? TARGET : nullptr;
+    return TARGET && TARGET->mapped() ? TARGET : nullptr;
 }
 
 PHLMONITOR CShareRedirector::placeholderMonitor(const SCapture& capture) const {
@@ -208,7 +210,7 @@ PHLWINDOW CShareRedirector::serveWindow(SCapture& capture) {
     if (!capture.nothing) {
         if (capture.mode == SCapture::FOLLOW_TARGET)
             wanted = validTarget();
-        else if (const auto O = capture.origin.lock(); O && O->m_isMapped)
+        else if (const auto O = capture.origin.lock(); O && O->mapped())
             wanted = O;
     }
 
@@ -223,7 +225,7 @@ PHLWINDOW CShareRedirector::serveWindow(SCapture& capture) {
     if (!capture.nothing) {
         capture.nothing      = true;
         capture.pausedByUser = false;
-        Log::logger->log(Log::DEBUG, "[hyprshare] capture {} entered NOTHING (served window gone); serving placeholder", capture.id);
+        LOG(Log::DEBUG, "[hyprshare] capture {} entered NOTHING (served window gone); serving placeholder", capture.id);
     }
     capture.served = {};
     return nullptr;
@@ -468,25 +470,32 @@ void CShareRedirector::doPlaceholderCopy(SPlaceholderFrame* frame) {
     frame->resource->sendReady((sizeof(sec) > 4) ? sec >> 32 : 0, sec & 0xFFFFFFFF, nsec);
 }
 
-// Render a solid black frame into the client's buffer. Mirrors CScreenshareFrame::copyShm /
-// copyDmabuf, drawing only a black clear. beginRender/beginFullFakeRender make the EGL context
-// current themselves (initRender), so this is safe to call from the throttle timer.
+// Render a solid black frame into the client's buffer. Mirrors CScreenshareFrame::beginCopy /
+// copyShm / copyDmabuf, drawing only a black clear. Rendering begins on the renderer's single render
+// context (which makes the EGL context current itself), so this is safe to call from the throttle
+// timer, but not while another render is in progress: then the frame is failed (the portal re-requests).
 bool CShareRedirector::renderPlaceholder(const SP<IHLBuffer>& buffer, const Vector2D& size, PHLMONITOR monitor) {
-    if (!g_pHyprRenderer)
+    if (!g_pHyprRenderer || g_pHyprRenderer->context().active())
         return false;
 
-    CRegion damage = {0, 0, size.x, size.y};
+    CRegion    damage = {0, 0, size.x, size.y};
+
+    const auto CLEAR = [&]() {
+        auto& ctx = g_pHyprRenderer->context();
+        ctx.m_data.outFB->setImageDescription(NColorManagement::DEFAULT_SRGB_IMAGE_DESCRIPTION);
+        ctx.m_data.blockScreenShader = true;
+        g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{Colors::BLACK}, damage);
+    };
 
     if (buffer->shm().success) {
         auto outFB = g_pHyprRenderer->createFB();
-        if (!outFB->alloc(size.x, size.y, buffer->shm().format))
+        if (!outFB || !outFB->alloc(size.x, size.y, buffer->shm().format))
             return false;
         outFB->setImageDescription(NColorManagement::DEFAULT_SRGB_IMAGE_DESCRIPTION);
 
         if (!g_pHyprRenderer->beginFullFakeRender(monitor, damage, outFB))
             return false;
-        g_pHyprRenderer->draw(CClearPassElement::SClearData{Colors::BLACK}, damage);
-        g_pHyprRenderer->m_renderData.blockScreenShader = true;
+        CLEAR();
         g_pHyprRenderer->endRender();
 
         bool ok = true;
@@ -494,16 +503,13 @@ bool CShareRedirector::renderPlaceholder(const SP<IHLBuffer>& buffer, const Vect
             if (ok && !outFB->readPixels(CHLBufferReference(buffer), rect.x1, rect.y1, rect.x2 - rect.x1, rect.y2 - rect.y1))
                 ok = false;
         });
-        g_pHyprRenderer->m_renderData.pMonitor.reset();
         return ok;
     }
 
     if (buffer->dmabuf().success) {
         if (!g_pHyprRenderer->beginRenderToBuffer(monitor, damage, buffer, true))
             return false;
-        g_pHyprRenderer->m_renderData.currentFB->setImageDescription(NColorManagement::DEFAULT_SRGB_IMAGE_DESCRIPTION);
-        g_pHyprRenderer->draw(CClearPassElement::SClearData{Colors::BLACK}, damage);
-        g_pHyprRenderer->m_renderData.blockScreenShader = true;
+        CLEAR();
         g_pHyprRenderer->endRender(); // a solid clear has nothing async to wait on
         return true;
     }
@@ -567,7 +573,7 @@ void CShareRedirector::prune(Time::steady_tp now) {
         m_target.reset();
 
     // A paused window that closed has nothing to resume to; its captures just stay in NOTHING.
-    if (!m_paused.expired() && !m_paused->m_isMapped)
+    if (!m_paused.expired() && !m_paused->mapped())
         m_paused.reset();
 }
 
@@ -580,7 +586,7 @@ void CShareRedirector::updateTags() {
             continue;
 
         const auto SERVED = c.served.lock();
-        if (!SERVED || !SERVED->m_isMapped || std::ranges::contains(desired, SERVED))
+        if (!SERVED || !SERVED->mapped() || std::ranges::contains(desired, SERVED))
             continue;
 
         desired.emplace_back(SERVED);
@@ -646,7 +652,7 @@ void CShareRedirector::syncModeTags(bool force) {
 
     std::erase_if(m_modeTagged, [](const auto& ref) { return ref.expired(); });
     for (const auto& w : Desktop::windowState()->windows()) {
-        if (!w->m_isMapped || std::ranges::any_of(m_modeTagged, [&](const auto& ref) { return ref.lock() == w; }))
+        if (!w->mapped() || std::ranges::any_of(m_modeTagged, [&](const auto& ref) { return ref.lock() == w; }))
             continue;
         setModeTag(w, true);
         m_modeTagged.emplace_back(w);
@@ -696,14 +702,14 @@ void CShareRedirector::onShareChanged() {
 
 SDispatchResult CShareRedirector::shareWindow(const std::string& selector) {
     const auto TARGET = selector.empty() ? Desktop::focusState()->window() : Desktop::viewState()->query().selector(selector).runWindow();
-    if (!TARGET || !TARGET->m_isMapped)
+    if (!TARGET || !TARGET->mapped())
         return {.success = false, .error = selector.empty() ? "sharewindow: no focused window" : std::format("sharewindow: no window matches \"{}\"", selector)};
 
     return shareWindowTarget(TARGET);
 }
 
 SDispatchResult CShareRedirector::shareWindowTarget(const PHLWINDOW& TARGET) {
-    if (!TARGET || !TARGET->m_isMapped)
+    if (!TARGET || !TARGET->mapped())
         return {.success = false, .error = "sharewindow: target window is gone"};
 
     const auto NOW = Time::steadyNow();
@@ -730,7 +736,7 @@ SDispatchResult CShareRedirector::shareWindowTarget(const PHLWINDOW& TARGET) {
     m_paused.reset();
     onShareChanged();
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] serving {} ({}) to {} share(s)", addressString(addressOf(TARGET)), TARGET->m_class, affected);
+    LOG(Log::DEBUG, "[hyprshare] serving {} ({}) to {} share(s)", addressString(addressOf(TARGET)), TARGET->metadata().appID(), affected);
     return {};
 }
 
@@ -748,7 +754,7 @@ SDispatchResult CShareRedirector::clear() {
     m_paused.reset();
     onShareChanged();
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] redirects cleared");
+    LOG(Log::DEBUG, "[hyprshare] redirects cleared");
     return {};
 }
 
@@ -782,7 +788,7 @@ SDispatchResult CShareRedirector::pause() {
     updateTags();
     armTimer();
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] paused {} share(s){}", affected, was ? std::format(" (was {})", addressString(addressOf(was))) : "");
+    LOG(Log::DEBUG, "[hyprshare] paused {} share(s){}", affected, was ? std::format(" (was {})", addressString(addressOf(was))) : "");
     return {};
 }
 
@@ -799,7 +805,7 @@ CShareRedirector::SSharedWindow CShareRedirector::sharedWindow() const {
     if (!best)
         return {};
 
-    const auto MAPPED = [](PHLWINDOW w) { return w && w->m_isMapped ? w : nullptr; };
+    const auto MAPPED = [](PHLWINDOW w) { return w && w->mapped() ? w : nullptr; };
     if (!best->nothing) {
         // `served` is what the last request was answered with; a capture that has not been asked since
         // a retarget still resolves to what its next request will get.
@@ -847,7 +853,7 @@ std::vector<wl_client*> CShareRedirector::forgetAll() {
     updateTags(); // nobody is served: removes `screenshared`, `screenshare-mode`, damages glyphs
     armTimer();
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] forgot every capture ({} client(s))", clients.size());
+    LOG(Log::DEBUG, "[hyprshare] forgot every capture ({} client(s))", clients.size());
     return clients;
 }
 
@@ -862,7 +868,7 @@ std::string CShareRedirector::fingerprint() const {
     if (SHARED.state) {
         fp += std::format("|s{}:{:x}", SHARED.state, rc<uintptr_t>(SHARED.window.get()));
         if (SHARED.window)
-            fp += std::format(":{}:{}", SHARED.window->m_class, SHARED.window->m_title);
+            fp += std::format(":{}:{}", SHARED.window->metadata().appID(), SHARED.window->metadata().title());
     }
     return fp;
 }
@@ -873,7 +879,8 @@ static std::string sharedWindowJSON(const CShareRedirector::SSharedWindow& share
 
     const auto& W = shared.window;
     return std::format(R"({{"state": "{}", "address": "{}", "alive": {}, "class": "{}", "title": "{}", "workspace": "{}"}})", shared.state, W ? addressString(addressOf(W)) : "",
-                       !!W, W ? jsonEscape(W->m_class) : "", W ? jsonEscape(W->m_title) : "", W && W->m_workspace ? jsonEscape(W->m_workspace->m_name) : "");
+                       !!W, W ? jsonEscape(W->metadata().appID()) : "", W ? jsonEscape(W->metadata().title()) : "",
+                       W && W->m_workspace ? jsonEscape(W->m_workspace->displayName()) : "");
 }
 
 std::string CShareRedirector::statusJSON() const {

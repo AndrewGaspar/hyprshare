@@ -9,10 +9,10 @@
 //
 // Two hard invariants, both learned from live crashes:
 //   1. EVERY capture request from a client must get a real frame resource for its new_id and must be
-//      answered (buffer+copy→ready, or failed). 0.56's captureToplevel returns early for a null window
-//      WITHOUT creating the resource; libwayland then reserves that id as a NULL object, and the next
-//      destroy request on it posts wl_display error 0 (invalid object) and kills the portal. So we
-//      never let a request reach that early return with null.
+//      answered (buffer+copy→ready, or failed). captureToplevel (still in 0.57) returns early for a
+//      null window WITHOUT creating the resource; libwayland then reserves that id as a NULL object,
+//      and the next destroy request on it posts wl_display error 0 (invalid object) and kills the
+//      portal. So we never let a request reach that early return with null.
 //   2. Closing the shared window must NOT silently reveal another window. When the served window dies
 //      the capture enters NOTHING: it is served a black PLACEHOLDER (at the last advertised size, so no
 //      renegotiation) until the user explicitly shares something again. NOTHING is sticky and keyed on

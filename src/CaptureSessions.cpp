@@ -5,7 +5,7 @@
 
 #include <src/Compositor.hpp>
 #include <src/config/values/types/IntValue.hpp>
-#include <src/desktop/view/Window.hpp>
+#include <src/desktop/view/window/Window.hpp>
 #include <src/event/EventBus.hpp>
 #include <src/managers/eventLoop/EventLoopManager.hpp>
 #include <src/managers/eventLoop/EventLoopTimer.hpp>
@@ -54,6 +54,7 @@ static const char* typeName(eScreenshareType type) {
         case SHARE_MONITOR: return "monitor";
         case SHARE_WINDOW: return "window";
         case SHARE_REGION: return "region";
+        case SHARE_WORKSPACE: return "workspace"; // hyprland-workspace-image-capture-source (0.57)
         default: return "none";
     }
 }
@@ -81,7 +82,7 @@ void HyprShare::registerStopConfig(void* handle) {
     // The name must be a string literal: the config manager keeps the pointer (-z nodelete keeps it mapped).
     graceValue() = makeShared<Config::Values::CIntValue>("plugin:hyprshare:stop_grace_ms", "after sharestop, refuse new frames from the stopped clients for this long (ms)", 2000);
     if (!HyprlandAPI::addConfigValueV2(handle, graceValue()))
-        Log::logger->log(Log::ERR, "[hyprshare] failed to register plugin:hyprshare:stop_grace_ms");
+        LOG(Log::ERR, "[hyprshare] failed to register plugin:hyprshare:stop_grace_ms");
 }
 
 std::chrono::milliseconds HyprShare::stopGrace() {
@@ -329,7 +330,7 @@ size_t CCaptureSessions::stopAll() {
         m_graceTimer->updateTimeout(GRACE + std::chrono::milliseconds(1));
     }
 
-    Log::logger->log(Log::DEBUG, "[hyprshare] sharestop: stopped {} session(s), refusing {} client(s) for {} ms", stopped, clients.size(), GRACE.count());
+    LOG(Log::DEBUG, "[hyprshare] sharestop: stopped {} session(s), refusing {} client(s) for {} ms", stopped, clients.size(), GRACE.count());
     notifyChanged();
     return stopped;
 }
