@@ -31,7 +31,7 @@ original a different window. XDPH sees a size change and renegotiates its PipeWi
   renegotiates) until you explicitly `sharewindow` again. A target closing does **not** fall back to
   the picked window; a new window (even one that reuses a dead window's address) does not leave the
   state. State is keyed on the capture, never on an address.
-- **Every capture request always gets a real frame and an answer.** 0.56's `captureToplevel`
+- **Every capture request always gets a real frame and an answer.** `captureToplevel` (0.56 and 0.57)
   returns early for a null window *without creating the frame resource*; libwayland then leaves that
   new-id a NULL object, and the client's next destroy on it posts `wl_display error 0 (invalid
   object)` and kills the portal. The plugin creates the resource itself for every request (a
@@ -45,6 +45,7 @@ event-loop timers). Nothing touches the XR frame thread.
 
 ## Build
 
+This branch (`hyprland-0.57`) targets HypXRland on **Hyprland 0.57**; `master` is the 0.56 version.
 The plugin must be compiled against the **exact Hyprland tree the running compositor was built
 from** — not `/usr/include/hyprland`, which belongs to stock hyprland with different layouts.
 
@@ -68,10 +69,17 @@ version mismatch the plugin refuses to load (it compares `__hyprland_api_get_has
 client hash in `pluginInit`, before hooking anything).
 
 For packaging, `make HYPRLAND_PC_DIR=/usr/lib/hypxrland/pkgconfig` takes the include paths from a
-hypxrland `hyprland.pc` instead of the source tree (untested until that headers package exists).
+hypxrland `hyprland.pc` instead of the source tree (`hypxrland-headers`, or a stage of the same
+layout such as HypXRland's `scripts/fishfood-plugins.sh` builds). `HYPRLAND_PC_DIR` is searched
+before `PKG_CONFIG_PATH`, which still resolves `hyprland.pc`'s own dependencies.
+
+The compositor's `HYPRLAND_VERSION` define comes from that `hyprland.pc` (or the headers tree's
+`VERSION` file); `make print-hyprland-version` shows it, `HYPRLAND_VERSION=` overrides it.
+
 The .so is linked `-z nodelete`: the compositor keeps pointers into it after unload (config value
-names, a decoration a hidden window only frees once shown again, pass-element vtables), and keeping
-the image mapped makes those inert instead of dangling.
+names, a decoration a queued draw still holds — in 0.56 also one a hidden window only frees once
+shown again — and pass-element vtables), and keeping the image mapped makes those inert instead of
+dangling.
 
 ## Load / unload (live session)
 
@@ -255,7 +263,8 @@ hl.window_rule({ name = "hyprshare-border",   match = { tag = "screenshared" }, 
 ```
 
 - `shareMode`: any hyprshare window capture is active (in any state, including paused / placeholder).
-- `capturing`: any compositor capture session is sharing right now — monitor, region or window, over
+- `capturing`: any compositor capture session is sharing right now — monitor, region, window or
+  (0.57) workspace, over
   any protocol (wlr-screencopy clients such as wf-recorder or a portal's monitor share,
   ext-image-copy-capture, toplevel export), whether or not hyprshare redirects it. It is the
   session's own sharing flag, the exact thing the built-in `screencast` / `screencastv2` events
@@ -272,7 +281,8 @@ hl.window_rule({ name = "hyprshare-border",   match = { tag = "screenshared" }, 
 
   Every key is always present (`""` / `false` when there is no window). `sharefocus` succeeds exactly
   when `sharedWindow.alive` is true (when paused it focuses the paused window).
-- `sessions`: every live (not stopped) compositor capture session. `pid` is the capturing client
+- `sessions`: every live (not stopped) compositor capture session. `type` is `monitor`, `region`,
+  `window` or, from 0.57, `workspace` (a `hyprland-workspace-image-capture-source` capture). `pid` is the capturing client
   (XDPH, wf-recorder, …), `monitor` the output it captures (for a window, the window's monitor),
   `window` the captured window's address (window sessions only). The compositor keeps a
   wlr-screencopy / toplevel-export session after its client disconnects (it never stops it); such a
@@ -332,10 +342,22 @@ end
 make && make -C tests && tests/run-in-container.sh
 ```
 
-`tests/run-in-container.sh` starts a throwaway podman container (the `hypxrland-ctr` session image,
-for its labwc/kitty/jq — **not** its Hyprland), brings up a headless labwc there and nests the
-**host's installed `/usr/lib/hypxrland/Hyprland`** under it (bind-mounted read-only, with the host's
-exact `libhyprutils`). This Hyprland ignores `HYPRLAND_HEADLESS_ONLY`, so a seatless compositor
+`tests/run-in-container.sh` starts a throwaway podman container (the 0.57.2 `hypxrland-ctr` session
+image, `session-0572`, for its labwc/kitty/jq/grim — **not** its Hyprland), brings up a headless labwc
+there and nests the **host's installed `/usr/lib/hypxrland/Hyprland`** under it (bind-mounted
+read-only, with the host's exact `libhyprutils`). Another compositor build can be tested instead
+(`HYPRSHARE_HYPRLAND_BIN`, `HYPRSHARE_HYPRCTL_BIN`, `HYPRSHARE_HYPRLAND_LIBS`; see the script), and
+`HYPRSHARE_PLUGIN_DIR=<the build's HYPXR_PLUGIN_DIR>` makes every suite load the plugin by the
+packaged path `/usr/lib/hypxrland/plugins/hyprshare/hyprshare.so` through HypXRland's plugin
+redirect, as `hyprland-xr.lua` does:
+
+```sh
+B=~/code/hypxrland-0.57.0/build-omarchy46
+HYPRSHARE_HYPRLAND_BIN=$B/Hyprland HYPRSHARE_HYPRCTL_BIN=$B/hyprctl/hyprctl \
+HYPRSHARE_HYPRLAND_LIBS=~/.cache/hypxrland-deps/prefix-omarchy46/lib \
+HYPRSHARE_PLUGIN_DIR=$(sed -n 's/^HYPXR_PLUGIN_DIR:STRING=//p' $B/CMakeCache.txt) tests/run-in-container.sh
+```
+ This Hyprland ignores `HYPRLAND_HEADLESS_ONLY`, so a seatless compositor
 can only run nested; the container keeps that off the live display. `tests/run-isolated.sh`
 (the actual test) also runs on the host given `NEST_WAYLAND=<socket>`, with a clean `env -i`
 environment, private `XDG_RUNTIME_DIR`/`HOME`, `HYPRLAND_NO_SD_VARS=1`, the real `hyprctl` binary
@@ -358,6 +380,9 @@ session after `stopped`) unless `--exit-on-failed`. `tests/click-logger` is a so
 xdg-shell window that prints every pointer button it receives; `tests/vpointer` injects moves,
 clicks and drags through `zwlr_virtual_pointer_v1` (a real pointer device to the compositor);
 on-screen pixels are read with `grim`.
+
+Each suite adds one check ("packaged path loads through the plugin redirect") when
+`HYPRSHARE_PLUGIN_DIR` is set.
 
 Share suite (57 checks): load + hash check against the live binary; per-frame sizes before/after
 `sharewindow`; two Electron-style sessions on one origin following; uint-handle path; real shm +
